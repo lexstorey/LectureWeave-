@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -344,6 +344,99 @@ def route_library_logging(writer: io.TextIOBase) -> None:
                 getattr(handler, "stream", None), SignalWriter
             ):
                 handler.setStream(writer)
+
+
+class VideoDownloadThread(QThread):
+    progress = Signal(int, int)
+    completed = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, link: str, destination: Path) -> None:
+        super().__init__()
+        self.link = link
+        self.destination = destination
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        from video_download import DownloadCancelled, DownloadError, download_recording
+
+        try:
+            path = download_recording(
+                self.link,
+                self.destination,
+                lambda received, total: self.progress.emit(
+                    min(received, 2**31 - 1), min(total, 2**31 - 1)
+                ),
+                self.cancel_event,
+            )
+            self.completed.emit(str(path))
+        except DownloadCancelled:
+            self.cancelled.emit()
+        except DownloadError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(f"The download failed: {exc}")
+
+
+class DownloadLinkDialog(QDialog):
+    """Ask for the copied link, the file name and the folder."""
+
+    def __init__(self, parent: QWidget, link: str, name: str, folder: Path) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Download recording — {APP_NAME}")
+        self.setMinimumWidth(620)
+        self.setStyleSheet(parent.styleSheet())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(8)
+        intro = QLabel(
+            "Paste the link copied with the F12 command while the recording was playing. "
+            "Only download recordings you are permitted to access."
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("hint")
+        layout.addWidget(intro)
+        layout.addWidget(MainWindow.field_label("Link"))
+        self.link_edit = QLineEdit(link)
+        self.link_edit.setPlaceholderText("https://…")
+        layout.addWidget(self.link_edit)
+        layout.addWidget(MainWindow.field_label("Save the video as"))
+        self.name_edit = QLineEdit(name)
+        layout.addWidget(self.name_edit)
+        layout.addWidget(MainWindow.field_label("In folder"))
+        folder_row = QHBoxLayout()
+        self.folder_edit = QLineEdit(str(folder))
+        choose = QPushButton("Choose…")
+        choose.clicked.connect(self.choose_folder)
+        folder_row.addWidget(self.folder_edit, 1)
+        folder_row.addWidget(choose)
+        layout.addLayout(folder_row)
+        hint = QLabel(
+            "The video is named like your lecture pack and saved next to it, then selected as the recording."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox()
+        download = buttons.addButton("Download", QDialogButtonBox.ButtonRole.AcceptRole)
+        download.setObjectName("primary")
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def choose_folder(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "Choose a folder", self.folder_edit.text())
+        if selected:
+            self.folder_edit.setText(selected)
+
+    def values(self) -> tuple[str, str, Path]:
+        return (
+            self.link_edit.text().strip(),
+            self.name_edit.text().strip(),
+            Path(self.folder_edit.text().strip().strip('"') or "."),
+        )
 
 
 class ProcessingCancelled(RuntimeError):
@@ -1118,6 +1211,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("LectureWeave", "LectureWeavePlus")
         self.last_output: Path | None = None
         self.tray_icon: QSystemTrayIcon | None = None
+        self.video_download_worker: VideoDownloadThread | None = None
 
         self.setStyleSheet(
             f"""
@@ -1272,8 +1366,14 @@ class MainWindow(QMainWindow):
         self.video_edit.file_dropped.connect(self.set_video)
         browse_video = QPushButton("Browse…")
         browse_video.clicked.connect(self.browse_video)
+        self.download_video_button = QPushButton("Download from link…")
+        self.download_video_button.setToolTip(
+            "Download the recording from the link copied with the F12 command"
+        )
+        self.download_video_button.clicked.connect(self.download_video_from_link)
         video_row.addWidget(self.video_edit, 1)
         video_row.addWidget(browse_video)
+        video_row.addWidget(self.download_video_button)
         video_layout.addLayout(video_row)
 
         console_help = QFrame()
@@ -1286,8 +1386,9 @@ class MainWindow(QMainWindow):
         console_help_layout.addWidget(
             self.hint_label(
                 "While the authorised recording is open and playing, press F12, choose Console, "
-                "paste the command below and press Enter. It copies the video element’s current "
-                "source URL. This does not bypass course access; the app still requires a local video file."
+                "paste the command below and press Enter. It copies the video’s link. Then click "
+                "Download from link… and LectureWeave+ saves the video next to your lecture pack. "
+                "This does not bypass course access: the link only works while you are signed in."
             )
         )
         command_row = QHBoxLayout()
@@ -1713,7 +1814,7 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(BLACKBOARD_VIDEO_COMMAND)
         self.status.setText("Blackboard F12 command copied to the clipboard.")
 
-    def set_video(self, value: str) -> None:
+    def set_video(self, value: str, keep_names: bool = False) -> None:
         path = Path(value).expanduser().resolve()
         previous = self.video_edit.text().strip().strip('"')
         if (
@@ -1732,12 +1833,90 @@ class MainWindow(QMainWindow):
             if answer == QMessageBox.StandardButton.Yes:
                 self.comments_edit.clear()
         self.video_edit.setText(str(path))
+        if keep_names:
+            return
         self.output_follows_title = True
         self.title_edit.setText(f"{path.stem} Transcript and Slides")
         self.sync_output_to_title()
         self.status.setText(
             "Video selected. Paste chat comments if you have them, then create the document."
         )
+
+    def download_video_from_link(self) -> None:
+        if self.video_download_worker and self.video_download_worker.isRunning():
+            return
+        clipboard = QApplication.clipboard().text().strip().strip("'\"")
+        link = clipboard if re.match(r"^(https?|blob):", clipboard, re.IGNORECASE) else ""
+        name = self.title_edit.text().strip() or "Lecture"
+        output = self.output_edit.text().strip().strip('"')
+        folder = Path(output).parent if output else Path.home() / "Downloads"
+        dialog = DownloadLinkDialog(self, link, name, folder)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        link, name, folder = dialog.values()
+        from video_download import DownloadError, check_link, clean_link
+
+        try:
+            check_link(clean_link(link))
+        except DownloadError as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+        stem = self.safe_file_stem(name)
+        # Name the lecture pack after the same title, in the same folder.
+        self.title_edit.setText(name)
+        self.output_follows_title = True
+        self.output_edit.setText(str(folder / f"{stem}.docx"))
+        self.sync_output_to_title()
+        destination = folder / f"{stem}.mp4"
+        self.video_download_worker = VideoDownloadThread(link, destination)
+        self.video_download_worker.progress.connect(self.video_download_progress)
+        self.video_download_worker.completed.connect(self.video_download_complete)
+        self.video_download_worker.failed.connect(self.video_download_failed)
+        self.video_download_worker.cancelled.connect(self.video_download_cancelled)
+        self.start_button.setEnabled(False)
+        self.download_video_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.status.setText(f"Downloading the recording to {destination.name}…")
+        self.video_download_worker.start()
+
+    def video_download_progress(self, received: int, total: int) -> None:
+        if total > 0:
+            self.progress.setRange(0, 1000)
+            self.progress.setValue(int(received * 1000 / total))
+            self.status.setText(
+                f"Downloading the recording… {received / 1048576:.0f} of {total / 1048576:.0f} MB "
+                f"({received * 100 // total}%)"
+            )
+        else:
+            self.progress.setRange(0, 0)
+            self.status.setText(f"Downloading the recording… {received / 1048576:.0f} MB")
+
+    def video_download_finished(self) -> None:
+        self.start_button.setEnabled(True)
+        self.download_video_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setVisible(False)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+
+    def video_download_complete(self, path: str) -> None:
+        self.video_download_finished()
+        self.progress.setValue(1)
+        self.set_video(path, keep_names=True)
+        self.status.setText(
+            f"Recording downloaded to {Path(path).name}. Add chat or decks if you have them, then create the pack."
+        )
+
+    def video_download_failed(self, message: str) -> None:
+        self.video_download_finished()
+        self.status.setText("The recording could not be downloaded.")
+        QMessageBox.warning(self, APP_NAME, message)
+
+    def video_download_cancelled(self) -> None:
+        self.video_download_finished()
+        self.status.setText("Download cancelled.")
 
     @staticmethod
     def safe_file_stem(text: str) -> str:
@@ -2072,6 +2251,10 @@ class MainWindow(QMainWindow):
         self.settings_button.setEnabled(not active)
 
     def cancel_processing(self) -> None:
+        if self.video_download_worker and self.video_download_worker.isRunning():
+            self.video_download_worker.cancel_event.set()
+            self.status.setText("Cancelling the download…")
+            return
         if not self.worker or not self.worker.isRunning():
             return
         answer = QMessageBox.question(

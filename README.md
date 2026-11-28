@@ -15,6 +15,9 @@ reading copy with slide images.
 ## Current capabilities
 
 - Drag-and-drop local lecture videos
+- **Download from link…**: paste the link copied with the F12 command and the
+  recording is downloaded next to your lecture pack, named after its title
+  (direct video links and HLS streams)
 - A short opening animation with sound while the app loads (the sound bars
   turn into transcript lines), skippable with a click and switchable off in
   Settings
