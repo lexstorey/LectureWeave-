@@ -67,5 +67,17 @@ class NamingTests(unittest.TestCase):
         self.assertEqual("/tmp/custom.docx", window.output_edit.text())
 
 
+class ClaudePackDefaultTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_claude_pack_starts_ticked_even_after_an_untick(self):
+        window = gui.MainWindow()
+        window.pack_check.setChecked(False)
+        window.close()
+        self.assertTrue(gui.MainWindow().pack_check.isChecked())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.5.4"
+APP_VERSION = "0.5.5"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -1528,8 +1528,9 @@ class MainWindow(QMainWindow):
         output_layout.addWidget(self.title_edit)
         output_layout.addWidget(self.field_label("Create"))
         self.pack_check = QCheckBox("Claude pack (.md) — full transcript by slide, for your study Claude")
-        self.pack_check.setChecked(self.settings.value("output/pack", True, type=bool))
-        self.pack_check.toggled.connect(lambda checked: self.settings.setValue("output/pack", checked))
+        # The pack is the main output: it starts ticked every session, so an
+        # accidental untick (the whole label is clickable) is never remembered.
+        self.pack_check.setChecked(True)
         self.docx_check = QCheckBox("Word reading copy (.docx) — slide images and transcript")
         self.docx_check.setChecked(self.settings.value("output/docx", True, type=bool))
         self.docx_check.toggled.connect(lambda checked: self.settings.setValue("output/docx", checked))
