@@ -46,6 +46,8 @@ reading copy with slide images.
   and common words
 - Speech split at slide changes using word timestamps, so sentences land under
   the right slide
+- Follows a lecturer scrolling through a supplied PDF (a judgment, an Act):
+  long moving stretches are split by the page on screen and marked as scrolled
 - Timestamped Blackboard-style chat comment import
 - Review screen for correcting deck numbers, slide text and transcript before export
 - Optional Word reading copy that separates slide text from the lecturer's discussion

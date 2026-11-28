@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.5.3"
+APP_VERSION = "0.5.4"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -731,6 +731,17 @@ class ProcessingThread(QThread):
                         f"Matched {matched} of {len(slides)} video appearances to "
                         f"{len(deck_pages)} slides in {len(deck_summaries)} deck(s)"
                     )
+                if deck_pages:
+                    from scroll_tracking import split_scrolling_spans
+
+                    slides, scrolled = split_scrolling_spans(
+                        self.video, slides, deck_pages, slides_dir / "scrolling", self.report_progress
+                    )
+                    if scrolled:
+                        print(
+                            f"Followed document scrolling in {scrolled} stretch(es); "
+                            "split them by the page on screen"
+                        )
                 glossary = load_glossary(self.glossary_path)
                 if glossary:
                     print(f"Loaded {len(glossary)} glossary term(s)")
@@ -852,6 +863,7 @@ class ProcessingThread(QThread):
                             "deck_label",
                             "match_confidence",
                             "match_alternative",
+                            "scrolled",
                             "deck_text",
                             "deck_image",
                             "slide_text",

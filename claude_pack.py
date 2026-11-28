@@ -507,6 +507,8 @@ def build_claude_pack(
         visual = visual_labels.get(int(slide.get("canonical_index", slide.get("index", position))))
         if visual:
             attributes.append(f'visual="{visual}"')
+        if slide.get("scrolled"):
+            attributes.append('scrolled="yes"')
         if end - start >= LONG_DWELL_SECONDS:
             attributes.append(f'long_dwell="{round((end - start) / 60)}m"')
         paragraphs = build_paragraphs(slide.get("segments", []), known_terms)
@@ -566,7 +568,8 @@ def build_claude_pack(
         "fillers removed) and chat posted at the time (`<chat>`). `<segment>` marks speech that "
         "is not about the slide on screen. `⟦word?⟧` is a low-confidence word; `↩chat-N` marks "
         "speech answering that chat comment. Slide identity is the deck letter plus the deck's "
-        "own slide number; `V` ids are video captures with no deck match.",
+        "own slide number; `V` ids are video captures with no deck match. `scrolled=\"yes\"` marks "
+        "a document being scrolled: its page boundaries are approximate.",
         "",
         f'<lecture title="{_attribute(title)}" source="{_attribute(video_name)}" '
         f'duration="{format_clock(duration)}" generated="{date.today().isoformat()}" '
@@ -671,6 +674,8 @@ project instructions still decide what you produce from them.
   a term list; if still unsure, keep it and flag it.
 - Never "correct" a statute, section, case or figure from the transcript alone.
   Use the slide or a primary source, and flag what you changed.
+- `scrolled="yes"` marks a document the lecturer scrolled through; its page
+  boundaries are approximate, so check neighbouring pages before relying on one.
 - `<emphasis_hits>` are keyword matches only. Confirm each from context.
 - If a visuals PDF is attached, look at the referenced V images for diagrams,
   tables and charts rather than trusting OCR text.
