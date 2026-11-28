@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -693,11 +693,22 @@ class ProcessingThread(QThread):
                             f"{deck_path.stat().st_mtime_ns}"
                         ).encode("utf-8")
                     ).hexdigest()[:16]
-                    pages = extract_slide_deck(
-                        deck_path,
-                        work_dir / "deck" / deck_fingerprint,
-                        self.report_progress,
-                    )
+                    try:
+                        pages = extract_slide_deck(
+                            deck_path,
+                            work_dir / "deck" / deck_fingerprint,
+                            self.report_progress,
+                        )
+                    except ProcessingCancelled:
+                        raise
+                    except Exception as exc:
+                        print(
+                            f"Deck {label} ({deck_path.name}) could not be read and was skipped: "
+                            f"{type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
+                        self.status.emit(f"Deck {label} could not be read; continuing without it…")
+                        continue
                     for page in pages:
                         page.deck = label
                     deck_pages.extend(pages)
@@ -2811,6 +2822,10 @@ def run_self_test() -> int:
     if not all(app_sounds.sound_path(name).is_file() for name in app_sounds.SOUNDS):
         return 10
     import splash  # noqa: F401  (bundled with the launcher)
+    try:
+        import pptx  # noqa: F401  (needed for PowerPoint slide packs)
+    except ImportError:
+        return 11
     return 0
 
 

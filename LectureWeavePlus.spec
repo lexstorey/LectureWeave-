@@ -15,6 +15,7 @@ for package in (
     "hf_xet",
     "rapidocr",
     "pypdfium2",
+    "pptx",
 ):
     package_data, package_binaries, package_hiddenimports = collect_all(package)
     datas += package_data
