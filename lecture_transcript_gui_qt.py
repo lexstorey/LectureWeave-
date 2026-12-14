@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -1328,6 +1328,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("LectureWeave", "LectureWeavePlus")
         self.last_output: Path | None = None
         self.tray_icon: QSystemTrayIcon | None = None
+        self.whisperx_verified: Path | None = None
         self.video_download_worker: VideoDownloadThread | None = None
 
         self.setStyleSheet(
@@ -2230,6 +2231,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("whisperx/python", str(python_path))
         self.whisperx_edit.setText(str(python_path))
         self.whisperx_check.setChecked(True)
+        self.whisperx_verified = Path(python_path).resolve()
         if result.get("cuda_available"):
             configure_cuda_runtime(python_path)
             detail = (
@@ -2468,14 +2470,16 @@ class MainWindow(QMainWindow):
         from transcript_only import is_audio_file
 
         transcript_only = self.transcript_only_check.isChecked() or is_audio_file(video)
-        if transcript_only and not self.whisperx_check.isChecked():
+        self.status.setText("Starting…")
+        QApplication.processEvents()
+        if transcript_only:
             # Speakers are the point of transcript-only mode: use WhisperX
             # whenever it is installed, without asking.
+            # No blocking check here: if WhisperX cannot run, the run carries
+            # on without speaker labels and the transcript says why.
             configured = self.whisperx_edit.text().strip().strip('"')
             whisperx_python = (
-                Path(configured).resolve()
-                if configured and whisperx_environment_ready(Path(configured).resolve())
-                else None
+                Path(configured).resolve() if configured and Path(configured).is_file() else None
             )
             proceed = True
         else:
@@ -2532,7 +2536,13 @@ class MainWindow(QMainWindow):
         while True:
             value = self.whisperx_edit.text().strip().strip('"')
             python_path = Path(value).resolve() if value else Path()
+            # The start-up check already verified this environment in the
+            # background; re-checking here loads PyTorch on the window's own
+            # thread and froze the app for up to a minute after clicking.
+            if value and self.whisperx_verified == python_path:
+                return True, python_path
             if value and whisperx_environment_ready(python_path):
+                self.whisperx_verified = python_path
                 return True, python_path
 
             prompt = QMessageBox(self)
