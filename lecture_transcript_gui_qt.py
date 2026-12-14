@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.5.5"
+APP_VERSION = "0.6.0"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -598,6 +598,7 @@ class ProcessingThread(QThread):
         pseudonymise: bool = True,
         bundle_zip: bool = False,
         review_slides: bool = True,
+        transcript_only: bool = False,
     ) -> None:
         super().__init__()
         self.video = video
@@ -616,6 +617,7 @@ class ProcessingThread(QThread):
         self.pseudonymise = pseudonymise
         self.bundle_zip = bundle_zip
         self.review_slides = review_slides
+        self.transcript_only = transcript_only
         self.result_files: list[Path] = []
         self.result_notes: list[str] = []
         self.whisperx_python = whisperx_python
@@ -647,6 +649,93 @@ class ProcessingThread(QThread):
         else:
             self.progress.emit(0, 0)
 
+    def run_transcript_only(
+        self, work_dir: Path, model_cache: Path, model_cache_key: str, staging_output: Path
+    ) -> Path:
+        """No slides: extract the audio, transcribe, label speakers, write the transcript."""
+        from transcript_only import extract_audio, write_transcript_docx, write_transcript_markdown
+
+        self.status.emit(f"Preparing the Whisper {self.model_name} speech model…")
+        prepare_whisper_model(self.model_name, model_cache, self.report_progress)
+        glossary = load_glossary(self.glossary_path)
+        vocabulary = ", ".join(glossary)[:1200].rsplit(",", 1)[0] if len(", ".join(glossary)) > 1200 else ", ".join(glossary)
+        key = hashlib.sha256(
+            f"{TRANSCRIPTION_SETTINGS_VERSION}|transcript-only|{vocabulary}".encode("utf-8")
+        ).hexdigest()[:12]
+        transcript_dir = work_dir / f"transcript-{model_cache_key}-{key}"
+        transcript_json = transcript_dir / "transcript.json"
+        self.status.emit("Extracting the audio…")
+        audio, duration = extract_audio(self.video, work_dir / "audio.wav", self.report_progress)
+        print(f"Extracted {int(duration // 60)}:{int(duration % 60):02d} of audio")
+        speaker_note = "speakers not labelled (turn on WhisperX in Settings to label them)"
+        try:
+            if self.reuse_transcript and transcript_json.exists():
+                segments = json.loads(transcript_json.read_text(encoding="utf-8"))
+                print(f"Loaded {len(segments)} cached speech segments")
+            else:
+                self.status.emit("Transcribing…")
+                segments, _device = transcribe(
+                    audio,
+                    work_dir,
+                    self.model_name,
+                    model_cache=model_cache,
+                    progress_callback=self.report_progress,
+                    hotwords=vocabulary,
+                    initial_prompt=(
+                        "A recorded conversation. Names are spelled correctly, with full punctuation."
+                    ),
+                )
+                write_transcript_files(segments, transcript_dir)
+                print(f"Transcribed {len(segments)} speech segments")
+            if self.whisperx_python:
+                cache_name = "whisperx-aligned-speakers.json" if self.hf_token else "whisperx-aligned.json"
+                aligned_cache = transcript_dir / cache_name
+                if self.reuse_transcript and aligned_cache.is_file():
+                    segments = json.loads(aligned_cache.read_text(encoding="utf-8"))
+                else:
+                    try:
+                        segments = enhance_with_whisperx(
+                            audio, segments, transcript_dir, self.whisperx_python,
+                            self.report_progress, self.hf_token,
+                        )
+                        aligned_cache.write_text(
+                            json.dumps(segments, indent=2, ensure_ascii=False), encoding="utf-8"
+                        )
+                    except Exception as exc:
+                        print(f"WhisperX could not finish; continuing without it: {exc}", file=sys.stderr)
+                speakers = {segment.get("speaker") for segment in segments if segment.get("speaker")}
+                if speakers:
+                    speaker_note = f"{len(speakers)} speakers detected"
+                elif not self.hf_token:
+                    speaker_note = "speakers not labelled (speaker labels need a Hugging Face token in Settings)"
+                else:
+                    speaker_note = "speakers not labelled (speaker detection did not finish; see the log)"
+        finally:
+            audio.unlink(missing_ok=True)
+        print(speaker_note[0].upper() + speaker_note[1:])
+        self.raise_if_cancelled()
+
+        if self.write_pack:
+            transcript_md = self.output.with_suffix(".md")
+            summary = write_transcript_markdown(
+                transcript_md, self.title, self.video.name, duration, segments,
+                self.model_name, speaker_note,
+            )
+            self.result_files.append(transcript_md)
+            self.result_notes.append(
+                f"Transcript: {summary['paragraphs']} paragraphs, about {summary['words']:,} words; "
+                f"{speaker_note}."
+            )
+        if self.write_docx:
+            write_transcript_docx(staging_output, self.title, self.video.name, duration, segments, speaker_note)
+            os.replace(staging_output, self.output)
+            self.result_files.insert(0, self.output)
+        if self.bundle_zip and self.result_files:
+            self.result_files = [bundle_outputs(self.output.with_suffix(".zip"), self.result_files)]
+        for path in self.result_files:
+            print(f"Created {path}")
+        return self.result_files[0]
+
     def run(self) -> None:
         app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
         cache_root = app_data / "LectureTranscriptSlides"
@@ -669,6 +758,11 @@ class ProcessingThread(QThread):
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                 route_library_logging(writer)
                 self.raise_if_cancelled()
+                if self.transcript_only:
+                    primary = self.run_transcript_only(work_dir, model_cache, model_cache_key, staging_output)
+                    writer.flush()
+                    self.completed.emit(str(primary))
+                    return
                 self.status.emit(f"Preparing the Whisper {self.model_name} speech model…")
                 prepare_whisper_model(
                     self.model_name,
@@ -1273,6 +1367,7 @@ class MainWindow(QMainWindow):
             QPushButton#segment:checked {{ background: white; color: {PURPLE_DARK}; font-weight: 600; }}
             QPushButton#headerButton {{ background: transparent; color: white; border: 1px solid rgba(255, 255, 255, 90); padding: 8px 16px; }}
             QPushButton#headerButton:hover {{ background: rgba(255, 255, 255, 30); }}
+            QLabel#modeBanner {{ background: #FDF0DC; color: #5C3300; border-radius: 8px; padding: 8px 10px; font-size: 9pt; font-weight: 600; }}
             QPushButton#updateReady {{ background: #F4AD45; color: {PURPLE_DARK}; border: none; font-weight: 600; padding: 8px 16px; }}
             QPushButton#updateReady:hover {{ background: #F7BF67; }}
             QPushButton:disabled {{ color: #9B96A0; background: #EEECEF; }}
@@ -1522,6 +1617,14 @@ class MainWindow(QMainWindow):
         output_card, output_layout = self.card()
         output_layout.setSpacing(8)
         output_layout.addWidget(self.section_label("Output"))
+        self.mode_banner = QLabel(
+            "Transcript only is on: no slides, just the words and who said them. "
+            "Turn it off in Settings › General."
+        )
+        self.mode_banner.setObjectName("modeBanner")
+        self.mode_banner.setWordWrap(True)
+        self.mode_banner.setVisible(False)
+        output_layout.addWidget(self.mode_banner)
         output_layout.addWidget(self.field_label("Title"))
         self.title_edit = QLineEdit()
         self.title_edit.textEdited.connect(lambda _text: self.sync_output_to_title())
@@ -1625,6 +1728,7 @@ class MainWindow(QMainWindow):
         output_layout.addWidget(advanced)
         right_column.addWidget(output_card)
         self.configuration_cards = [video_card, deck_card, comments_card, output_card]
+        self.deck_card = deck_card
 
         # Run panel: primary action, progress and results
         run_card, run_layout = self.card()
@@ -1728,6 +1832,18 @@ class MainWindow(QMainWindow):
                 "With review off, generation goes straight from alignment to writing the files."
             )
         )
+        self.transcript_only_check = QCheckBox(
+            "Transcript only: no slides, just the words and who said them (for meetings and calls)"
+        )
+        self.transcript_only_check.setChecked(False)
+        self.transcript_only_check.toggled.connect(self.apply_mode)
+        general_layout.addWidget(self.transcript_only_check)
+        general_layout.addWidget(
+            self.hint_label(
+                "Transcript only switches itself off when LectureWeave+ restarts. It pulls just the "
+                "audio out of the video, so it is quicker, and it also accepts audio files."
+            )
+        )
         layout.addWidget(general_card)
 
         speakers_card, speakers_layout = self.card()
@@ -1814,6 +1930,18 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         self.settings_dialog = dialog
 
+    def apply_mode(self, transcript_only: bool) -> None:
+        self.mode_banner.setVisible(transcript_only)
+        self.deck_card.setVisible(not transcript_only)
+        if transcript_only:
+            self.pack_check.setText("Transcript (.md): timestamped, with speaker labels")
+            self.docx_check.setText("Word copy of the transcript (.docx)")
+            self.start_button.setText("Create transcript")
+        else:
+            self.pack_check.setText("Claude pack (.md) — full transcript by slide, for your study Claude")
+            self.docx_check.setText("Word reading copy (.docx) — slide images and transcript")
+            self.start_button.setText("Create lecture pack")
+
     def open_settings(self) -> None:
         self.settings_dialog.exec()
 
@@ -1829,7 +1957,7 @@ class MainWindow(QMainWindow):
             self,
             "Choose lecture recording",
             "",
-            "Video files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v);;All files (*.*)",
+            "Recordings (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.m4a *.mp3 *.wav *.aac *.flac *.ogg);;All files (*.*)",
         )
         if selected:
             self.set_video(selected)
@@ -2337,7 +2465,21 @@ class MainWindow(QMainWindow):
         model_name = self.preflight_transcription_model()
         if not model_name:
             return
-        proceed, whisperx_python = self.preflight_whisperx()
+        from transcript_only import is_audio_file
+
+        transcript_only = self.transcript_only_check.isChecked() or is_audio_file(video)
+        if transcript_only and not self.whisperx_check.isChecked():
+            # Speakers are the point of transcript-only mode: use WhisperX
+            # whenever it is installed, without asking.
+            configured = self.whisperx_edit.text().strip().strip('"')
+            whisperx_python = (
+                Path(configured).resolve()
+                if configured and whisperx_environment_ready(Path(configured).resolve())
+                else None
+            )
+            proceed = True
+        else:
+            proceed, whisperx_python = self.preflight_whisperx()
         if not proceed:
             return
         try:
@@ -2373,6 +2515,7 @@ class MainWindow(QMainWindow):
             pseudonymise=self.pseudonymise_check.isChecked(),
             bundle_zip=self.zip_check.isChecked(),
             review_slides=self.settings.value("review/enabled", True, type=bool),
+            transcript_only=transcript_only,
         )
         self.worker.status.connect(self.status.setText)
         self.worker.progress.connect(self.processing_progress)

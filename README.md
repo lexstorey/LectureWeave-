@@ -15,6 +15,9 @@ reading copy with slide images.
 ## Current capabilities
 
 - Drag-and-drop local lecture videos
+- **Transcript only** (Settings › General): for meetings and calls, pull just the
+  audio out of a video (or use an audio file), transcribe it and label the
+  speakers with WhisperX, with no slide steps
 - **Download from link…**: paste the link copied with the F12 command and the
   recording is downloaded next to your lecture pack, named after its title
   (direct video links and HLS streams)
