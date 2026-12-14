@@ -828,7 +828,8 @@ def _segment_from_words(template: dict[str, Any], words: list[dict[str, Any]]) -
     piece["words"] = words
     piece["start"] = float(words[0]["start"])
     piece["end"] = float(words[-1]["end"])
-    piece["text"] = re.sub(r"\s+", " ", "".join(str(word["word"]) for word in words)).strip()
+    # Whisper words carry a leading space, WhisperX words do not.
+    piece["text"] = " ".join(str(word["word"]).strip() for word in words if str(word["word"]).strip())
     piece.pop("straddles", None)
     return piece
 

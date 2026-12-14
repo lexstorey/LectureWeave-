@@ -165,13 +165,14 @@ def _segment_text(segment: dict[str, Any], known_terms: set[str]) -> str:
                 and letters.casefold() not in known_terms
                 and letters.casefold() not in COMMON_WORDS
             ):
-                leading = raw[: len(raw) - len(raw.lstrip())]
                 prefix = re.match(r"^\W*", core).group(0)
                 suffix = re.search(r"\W*$", core).group(0)
-                parts.append(f"{leading}{prefix}⟦{letters}?⟧{suffix}")
-            else:
-                parts.append(raw)
-        text = "".join(parts)
+                parts.append(f"{prefix}⟦{letters}?⟧{suffix}")
+            elif core:
+                parts.append(core)
+        # Whisper puts a space in front of each word but WhisperX does not,
+        # so join stripped words with exactly one space either way.
+        text = " ".join(parts)
     else:
         text = str(segment.get("text", ""))
     text = FILLER.sub("", text)
