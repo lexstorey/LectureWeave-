@@ -644,6 +644,15 @@ def prepare_whisper_model(
     raise RuntimeError(f"Could not download a complete Whisper model: {last_error}")
 
 
+class GpuUnavailableError(RuntimeError):
+    """The graphics card could not run (or finish) transcription.
+
+    Raised only when the caller asked not to fall back to the processor
+    silently, so the person can choose: try again, free the graphics card, or
+    accept a much slower run on the processor.
+    """
+
+
 def bounded_whisper_hotwords(model: Any, hotwords: str, maximum_tokens: int = 96) -> str:
     """Keep terminology useful without exhausting Whisper's decoding context.
 
@@ -672,6 +681,9 @@ def transcribe(
     progress_callback: ProgressCallback | None = None,
     hotwords: str = "",
     initial_prompt: str = DEFAULT_PROMPT,
+    allow_cpu_fallback: bool = True,
+    hotword_tokens: int = 96,
+    device_preference: str = "auto",
 ) -> tuple[list[dict[str, Any]], str]:
     # PyAV 19 removed the ``metadata_errors`` keyword while some Faster Whisper
     # releases still pass it.  Keep the tool usable with either PyAV API.
@@ -696,6 +708,10 @@ def transcribe(
     models_dir.mkdir(parents=True, exist_ok=True)
     model_path = prepare_whisper_model(model_name, models_dir, progress_callback)
     attempts = [("cuda", "float16"), ("cpu", "int8")]
+    if device_preference == "cpu":
+        attempts = [("cpu", "int8")]
+    elif not allow_cpu_fallback:
+        attempts = [("cuda", "float16")]
     last_error: Exception | None = None
     for device, compute_type in attempts:
         try:
@@ -713,7 +729,7 @@ def transcribe(
                 device=device,
                 compute_type=compute_type,
             )
-            safe_hotwords = bounded_whisper_hotwords(model, hotwords)
+            safe_hotwords = bounded_whisper_hotwords(model, hotwords, hotword_tokens)
             if hotwords and safe_hotwords != hotwords:
                 print(
                     f"Limited slide terminology from {len(hotwords)} to "
@@ -794,8 +810,10 @@ def transcribe(
                 )
             return segments, device
         except Exception as exc:
+            if type(exc).__name__ == "ProcessingCancelled":
+                raise  # the person pressed Cancel; that is not a graphics failure
             last_error = exc
-            if progress_callback and device == "cuda":
+            if progress_callback and device == "cuda" and allow_cpu_fallback:
                 progress_callback(
                     "model",
                     0,
@@ -803,6 +821,8 @@ def transcribe(
                     "NVIDIA transcription was unavailable; switching automatically to CPU…",
                 )
             print(f"Whisper attempt on {device} failed: {exc}", file=sys.stderr, flush=True)
+            if device == "cuda" and not allow_cpu_fallback:
+                raise GpuUnavailableError(str(exc)) from exc
     raise RuntimeError(f"Transcription failed: {last_error}")
 
 

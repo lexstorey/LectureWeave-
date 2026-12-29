@@ -10,7 +10,9 @@ pyannote model and ``HF_TOKEN`` is set.
 from __future__ import annotations
 
 import json
+import re
 import sys
+import threading
 import os
 from pathlib import Path
 import shutil
@@ -234,3 +236,213 @@ def enhance_with_whisperx(
         )
     return aligned
 
+
+
+# --- Step-by-step WhisperX for Recording mode ---------------------------------
+#
+# Alignment and speaker detection run as separate steps so each can be cached
+# and retried on its own: a new number of people, or a failed speaker step,
+# redoes only the speakers. Progress lines come back on stdout, Cancel stops
+# the child process, and the time limit scales with the recording's length.
+
+STEP_HELPER_SOURCE = r'''
+import json, os, sys
+from pathlib import Path
+
+def say(kind, value):
+    print(f"LW_{kind} {value}", flush=True)
+
+request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+output_path = Path(sys.argv[2])
+say("STAGE", "Loading WhisperX")
+import torch
+import whisperx
+device = "cuda" if torch.cuda.is_available() else "cpu"
+say("DEVICE", device)
+audio = whisperx.load_audio(request["audio"])
+
+if request["mode"] == "align":
+    say("STAGE", "Aligning words")
+    model, metadata = whisperx.load_align_model(language_code="en", device=device)
+    result = whisperx.align(
+        request["segments"], model, metadata, audio, device,
+        return_char_alignments=False,
+    )
+    segments = result.get("segments", [])
+else:
+    try:
+        from whisperx.diarize import DiarizationPipeline
+    except ImportError:
+        DiarizationPipeline = whisperx.DiarizationPipeline
+    token = os.environ.get("HF_TOKEN", "").strip()
+    say("STAGE", "Loading the speaker model")
+    try:
+        diarizer = DiarizationPipeline(token=token, device=device)
+    except OSError:
+        # Some Windows set-ups store cached files as links that cannot be
+        # opened ("Invalid argument"): load real copies from a plain folder.
+        from huggingface_hub import snapshot_download
+        local = Path(os.environ.get("HF_HOME", ".")) / "local" / "speaker-diarization-community-1"
+        snapshot_download("pyannote/speaker-diarization-community-1", local_dir=str(local), token=token)
+        diarizer = DiarizationPipeline(model_name=str(local), token=token, device=device)
+    say("STAGE", "Telling voices apart")
+    options = {key: value for key, value in (request.get("speakers") or {}).items() if value}
+    def progress(percent):
+        say("PROGRESS", float(percent))
+    try:
+        turns = diarizer(audio, progress_callback=progress, **options)
+    except TypeError:
+        turns = diarizer(audio, **options)
+    if isinstance(turns, tuple):
+        turns = turns[0]
+    result = whisperx.assign_word_speakers(turns, {"segments": request["segments"]})
+    segments = result.get("segments", [])
+output_path.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+say("DONE", len(segments))
+'''
+
+
+class WhisperXStepError(RuntimeError):
+    """A WhisperX step failed; the message is meant for the person."""
+
+
+def run_whisperx_step(
+    mode: str,
+    audio_path: Path,
+    segments: list[dict[str, Any]],
+    work_dir: Path,
+    python_executable: Path,
+    progress_callback: ProgressCallback | None = None,
+    hf_token: str | None = None,
+    speakers: dict[str, int] | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
+    timeout_seconds: float = 7200.0,
+    helper_source: str = STEP_HELPER_SOURCE,
+) -> list[dict[str, Any]]:
+    """Run one WhisperX step ('align' or 'speakers') in the WhisperX environment."""
+    import time
+
+    if mode not in {"align", "speakers"}:
+        raise ValueError(mode)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    helper = work_dir / "whisperx_step.py"
+    request = work_dir / f"whisperx_{mode}_request.json"
+    output = work_dir / f"whisperx_{mode}_output.json"
+    output.unlink(missing_ok=True)
+    helper.write_text(helper_source, encoding="utf-8")
+    payload_segments = (
+        [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in segments]
+        if mode == "align" else segments
+    )
+    request.write_text(
+        json.dumps(
+            {"mode": mode, "audio": str(audio_path), "segments": payload_segments,
+             "speakers": speakers or {}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    environment = os.environ.copy()
+    prepare_whisperx_environment(python_executable, work_dir, environment)
+    environment["HF_HOME"] = str(default_whisperx_python().parent.parent.parent / "hf-cache")
+    environment.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    environment["PYTHONUNBUFFERED"] = "1"
+    if hf_token and mode == "speakers":
+        environment["HF_TOKEN"] = hf_token
+    else:
+        environment.pop("HF_TOKEN", None)
+    label = "Aligning words with WhisperX" if mode == "align" else "Working out who is speaking"
+    if progress_callback:
+        progress_callback("whisperx", 0, 0, f"{label}…")
+    stderr_path = work_dir / f"whisperx_{mode}_stderr.txt"
+    with stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_file:
+        process = subprocess.Popen(
+            [str(python_executable), str(helper), str(request), str(output)],
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            text=True,
+            env=environment,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        lines: list[str] = []
+        reader = threading.Thread(
+            target=lambda: [lines.append(line.strip()) for line in process.stdout],  # type: ignore[union-attr]
+            daemon=True,
+        )
+        reader.start()
+        started = time.monotonic()
+        handled = 0
+        try:
+            while process.poll() is None:
+                time.sleep(0.25)
+                if cancel_requested and cancel_requested():
+                    raise WhisperXCancelled()
+                if time.monotonic() - started > timeout_seconds:
+                    raise WhisperXStepError(
+                        f"WhisperX stopped after {int(timeout_seconds // 60)} minutes without finishing."
+                    )
+                while handled < len(lines):
+                    line = lines[handled]
+                    handled += 1
+                    if line.startswith("LW_PROGRESS ") and progress_callback:
+                        try:
+                            percent = float(line.split(" ", 1)[1])
+                        except ValueError:
+                            continue
+                        progress_callback(
+                            "whisperx", int(percent * 10), 1000, f"{label} — {percent:.0f}%"
+                        )
+                    elif line.startswith("LW_STAGE ") and progress_callback:
+                        progress_callback("whisperx", 0, 0, line.split(" ", 1)[1] + "…")
+                    elif line.startswith("LW_DEVICE "):
+                        print(f"WhisperX {mode} is using the {line.split(' ', 1)[1].upper()}", flush=True)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        reader.join(timeout=2)
+    if process.returncode != 0 or not output.is_file():
+        detail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        raise WhisperXStepError(f"WhisperX {mode} step failed: {detail[-1200:] or 'no details'}")
+    if progress_callback:
+        progress_callback("whisperx", 1, 1, f"{label} — done.")
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+class WhisperXCancelled(RuntimeError):
+    pass
+
+
+def _norm(word: str) -> str:
+    return re.sub(r"[^\w']", "", str(word).casefold())
+
+
+def carry_word_confidence(
+    original: list[dict[str, Any]], aligned: list[dict[str, Any]], search_ahead: int = 40
+) -> list[dict[str, Any]]:
+    """Copy Whisper's per-word confidence onto WhisperX's realigned words.
+
+    WhisperX rebuilds the words with a 'score' that measures how well the
+    timing fitted, not whether the word is right. The doubt marks need
+    Whisper's own 'probability', so match the words up in order and copy it
+    across. Words that cannot be matched get no probability (and no mark).
+    """
+    source = [
+        (_norm(word.get("word", "")), word.get("probability"))
+        for segment in original
+        for word in segment.get("words") or []
+    ]
+    position = 0
+    for segment in aligned:
+        for word in segment.get("words") or []:
+            key = _norm(word.get("word", ""))
+            word.pop("probability", None)
+            if not key:
+                continue
+            for offset in range(position, min(len(source), position + search_ahead)):
+                if source[offset][0] == key:
+                    if source[offset][1] is not None:
+                        word["probability"] = float(source[offset][1])
+                    position = offset + 1
+                    break
+    return aligned

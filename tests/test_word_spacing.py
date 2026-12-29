@@ -27,10 +27,13 @@ class WordSpacingTests(unittest.TestCase):
         self.assertEqual(["So, what do we move?", "Next one."], [piece["text"] for piece in pieces])
 
     def test_transcript_with_speakers_has_spaces(self):
+        from transcript_only import TranscriptInfo
+
         segment = {"start": 0, "end": 5, "text": "x", "words": WHISPERX_WORDS, "speaker": "SPEAKER_00"}
+        info = TranscriptInfo("Call", ["call.mp4"], 5.0, [{"start": 0.0, "name": "call.mp4"}], "large-v3", "1 speakers detected")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "t.md"
-            write_transcript_markdown(path, "Call", "call.mp4", 5.0, [segment], "large-v3", "1 speakers detected")
+            write_transcript_markdown(path, info, [segment])
             self.assertIn("**Speaker 1:** So, what do we move?", path.read_text(encoding="utf-8"))
 
 

@@ -84,7 +84,7 @@ from lecture_to_docx import (
 
 
 APP_NAME = "LectureWeave+"
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.7.0"
 REPOSITORY_URL = "https://github.com/lexstorey/LectureWeave-"
 PURPLE = "#4A148C"
 PURPLE_DARK = "#32105D"
@@ -283,6 +283,35 @@ class DeckList(QListWidget):
         return [Path(self.item(row).data(Qt.ItemDataRole.UserRole)) for row in range(self.count())]
 
 
+class RecordingList(QListWidget):
+    """Recording files in the order they will be joined; accepts dropped files."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(110)
+        self.setMaximumHeight(170)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+
+    def paths(self) -> list[Path]:
+        return [Path(self.item(row).data(Qt.ItemDataRole.UserRole)) for row in range(self.count())]
+
+
 class SignalWriter(io.TextIOBase):
     def __init__(self, signal: Signal) -> None:
         self.signal = signal
@@ -443,6 +472,70 @@ class ProcessingCancelled(RuntimeError):
     """Raised cooperatively when the user cancels the active generation."""
 
 
+class RecordingThread(QThread):
+    """Runs a Recording job (transcript and speakers, no slides) off the window's thread."""
+
+    status = Signal(str)
+    progress = Signal(int, int)
+    log = Signal(str)
+    completed = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal()
+    gpu_problem = Signal(str)
+
+    def __init__(self, job) -> None:
+        super().__init__()
+        self.job = job
+        self.cancel_event = threading.Event()
+        self.result_files: list[Path] = []
+        self.result_notes: list[str] = []
+        self.speakers_ok = False
+        self.title = job.title
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        self.requestInterruption()
+
+    def report_progress(self, stage: str, current: int, total: int, detail: str) -> None:
+        if self.cancel_event.is_set() or self.isInterruptionRequested():
+            raise ProcessingCancelled("Cancelled by the user.")
+        self.status.emit(detail)
+        if total > 0:
+            self.progress.emit(min(1000, max(0, int(current * 1000 / total))), 1000)
+        else:
+            self.progress.emit(0, 0)
+
+    def run(self) -> None:
+        from lecture_to_docx import GpuUnavailableError
+        from transcript_only import run_recording
+        from whisperx_bridge import WhisperXCancelled
+
+        writer = SignalWriter(self.log)
+        try:
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+                route_library_logging(writer)
+                result = run_recording(
+                    self.job,
+                    self.report_progress,
+                    lambda: self.cancel_event.is_set(),
+                    log=lambda message: print(message, flush=True),
+                )
+            writer.flush()
+            self.result_files = result.files
+            self.result_notes = result.notes
+            self.speakers_ok = result.speakers_ok
+            self.completed.emit(str(result.files[0]) if result.files else str(self.job.output_dir))
+        except (ProcessingCancelled, WhisperXCancelled):
+            writer.flush()
+            self.cancelled.emit()
+        except GpuUnavailableError as exc:
+            writer.flush()
+            self.gpu_problem.emit(str(exc))
+        except Exception as exc:
+            writer.flush()
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class UpdateCheckThread(QThread):
     completed = Signal(object)
     failed = Signal(str)
@@ -598,7 +691,6 @@ class ProcessingThread(QThread):
         pseudonymise: bool = True,
         bundle_zip: bool = False,
         review_slides: bool = True,
-        transcript_only: bool = False,
     ) -> None:
         super().__init__()
         self.video = video
@@ -617,7 +709,6 @@ class ProcessingThread(QThread):
         self.pseudonymise = pseudonymise
         self.bundle_zip = bundle_zip
         self.review_slides = review_slides
-        self.transcript_only = transcript_only
         self.result_files: list[Path] = []
         self.result_notes: list[str] = []
         self.whisperx_python = whisperx_python
@@ -649,93 +740,6 @@ class ProcessingThread(QThread):
         else:
             self.progress.emit(0, 0)
 
-    def run_transcript_only(
-        self, work_dir: Path, model_cache: Path, model_cache_key: str, staging_output: Path
-    ) -> Path:
-        """No slides: extract the audio, transcribe, label speakers, write the transcript."""
-        from transcript_only import extract_audio, write_transcript_docx, write_transcript_markdown
-
-        self.status.emit(f"Preparing the Whisper {self.model_name} speech model…")
-        prepare_whisper_model(self.model_name, model_cache, self.report_progress)
-        glossary = load_glossary(self.glossary_path)
-        vocabulary = ", ".join(glossary)[:1200].rsplit(",", 1)[0] if len(", ".join(glossary)) > 1200 else ", ".join(glossary)
-        key = hashlib.sha256(
-            f"{TRANSCRIPTION_SETTINGS_VERSION}|transcript-only|{vocabulary}".encode("utf-8")
-        ).hexdigest()[:12]
-        transcript_dir = work_dir / f"transcript-{model_cache_key}-{key}"
-        transcript_json = transcript_dir / "transcript.json"
-        self.status.emit("Extracting the audio…")
-        audio, duration = extract_audio(self.video, work_dir / "audio.wav", self.report_progress)
-        print(f"Extracted {int(duration // 60)}:{int(duration % 60):02d} of audio")
-        speaker_note = "speakers not labelled (turn on WhisperX in Settings to label them)"
-        try:
-            if self.reuse_transcript and transcript_json.exists():
-                segments = json.loads(transcript_json.read_text(encoding="utf-8"))
-                print(f"Loaded {len(segments)} cached speech segments")
-            else:
-                self.status.emit("Transcribing…")
-                segments, _device = transcribe(
-                    audio,
-                    work_dir,
-                    self.model_name,
-                    model_cache=model_cache,
-                    progress_callback=self.report_progress,
-                    hotwords=vocabulary,
-                    initial_prompt=(
-                        "A recorded conversation. Names are spelled correctly, with full punctuation."
-                    ),
-                )
-                write_transcript_files(segments, transcript_dir)
-                print(f"Transcribed {len(segments)} speech segments")
-            if self.whisperx_python:
-                cache_name = "whisperx-aligned-speakers.json" if self.hf_token else "whisperx-aligned.json"
-                aligned_cache = transcript_dir / cache_name
-                if self.reuse_transcript and aligned_cache.is_file():
-                    segments = json.loads(aligned_cache.read_text(encoding="utf-8"))
-                else:
-                    try:
-                        segments = enhance_with_whisperx(
-                            audio, segments, transcript_dir, self.whisperx_python,
-                            self.report_progress, self.hf_token,
-                        )
-                        aligned_cache.write_text(
-                            json.dumps(segments, indent=2, ensure_ascii=False), encoding="utf-8"
-                        )
-                    except Exception as exc:
-                        print(f"WhisperX could not finish; continuing without it: {exc}", file=sys.stderr)
-                speakers = {segment.get("speaker") for segment in segments if segment.get("speaker")}
-                if speakers:
-                    speaker_note = f"{len(speakers)} speakers detected"
-                elif not self.hf_token:
-                    speaker_note = "speakers not labelled (speaker labels need a Hugging Face token in Settings)"
-                else:
-                    speaker_note = "speakers not labelled (speaker detection did not finish; see the log)"
-        finally:
-            audio.unlink(missing_ok=True)
-        print(speaker_note[0].upper() + speaker_note[1:])
-        self.raise_if_cancelled()
-
-        if self.write_pack:
-            transcript_md = self.output.with_suffix(".md")
-            summary = write_transcript_markdown(
-                transcript_md, self.title, self.video.name, duration, segments,
-                self.model_name, speaker_note,
-            )
-            self.result_files.append(transcript_md)
-            self.result_notes.append(
-                f"Transcript: {summary['paragraphs']} paragraphs, about {summary['words']:,} words; "
-                f"{speaker_note}."
-            )
-        if self.write_docx:
-            write_transcript_docx(staging_output, self.title, self.video.name, duration, segments, speaker_note)
-            os.replace(staging_output, self.output)
-            self.result_files.insert(0, self.output)
-        if self.bundle_zip and self.result_files:
-            self.result_files = [bundle_outputs(self.output.with_suffix(".zip"), self.result_files)]
-        for path in self.result_files:
-            print(f"Created {path}")
-        return self.result_files[0]
-
     def run(self) -> None:
         app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
         cache_root = app_data / "LectureTranscriptSlides"
@@ -758,11 +762,6 @@ class ProcessingThread(QThread):
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                 route_library_logging(writer)
                 self.raise_if_cancelled()
-                if self.transcript_only:
-                    primary = self.run_transcript_only(work_dir, model_cache, model_cache_key, staging_output)
-                    writer.flush()
-                    self.completed.emit(str(primary))
-                    return
                 self.status.emit(f"Preparing the Whisper {self.model_name} speech model…")
                 prepare_whisper_model(
                     self.model_name,
@@ -889,6 +888,12 @@ class ProcessingThread(QThread):
                                 self.report_progress,
                                 self.hf_token,
                             )
+                            # Save under the "speakers" name only when speakers
+                            # were really found, so a skipped speaker step is
+                            # tried again next time instead of being reused.
+                            has_speakers = any(item.get("speaker") for item in segments)
+                            if self.hf_token and not has_speakers:
+                                aligned_cache = transcript_dir / "whisperx-aligned.json"
                             aligned_cache.write_text(
                                 json.dumps(segments, indent=2, ensure_ascii=False),
                                 encoding="utf-8",
@@ -1456,9 +1461,33 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
         body.setObjectName("scrollBody")
-        body_layout = QHBoxLayout(body)
-        body_layout.setContentsMargins(24, 20, 24, 24)
+        page_layout = QVBoxLayout(body)
+        page_layout.setContentsMargins(24, 16, 24, 24)
+        page_layout.setSpacing(14)
+        type_row = QHBoxLayout()
+        type_row.addWidget(self.field_label("What are you working on?"))
+        type_frame = QFrame()
+        type_frame.setObjectName("segmented")
+        type_layout = QHBoxLayout(type_frame)
+        type_layout.setContentsMargins(4, 4, 4, 4)
+        type_layout.setSpacing(4)
+        self.type_buttons: dict[str, QPushButton] = {}
+        for key, label in (("lecture", "Lecture"), ("recording", "Recording")):
+            button = QPushButton(label)
+            button.setObjectName("segment")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setMinimumWidth(130)
+            button.clicked.connect(lambda _checked=False, key=key: self.set_work_type(key))
+            type_layout.addWidget(button)
+            self.type_buttons[key] = button
+        type_row.addWidget(type_frame)
+        self.type_hint = self.hint_label("")
+        type_row.addWidget(self.type_hint, 1)
+        page_layout.addLayout(type_row)
+        body_layout = QHBoxLayout()
         body_layout.setSpacing(18)
+        page_layout.addLayout(body_layout, 1)
         left_column = QVBoxLayout()
         left_column.setSpacing(14)
         right_column = QVBoxLayout()
@@ -1612,20 +1641,45 @@ class MainWindow(QMainWindow):
         )
         comments_layout.addWidget(self.pseudonymise_check)
         left_column.addWidget(comments_card)
+
+        # Recording files (Recording type only)
+        rec_files_card, rec_files_layout = self.card()
+        rec_files_layout.addWidget(self.section_label("Recording files"))
+        rec_files_layout.addWidget(
+            self.hint_label(
+                "Add one file, or several parts of one recording. They are joined in the order "
+                "shown, so times run on and voices are worked out across the whole session."
+            )
+        )
+        self.recording_list = RecordingList()
+        self.recording_list.files_dropped.connect(self.add_recording_files)
+        rec_files_layout.addWidget(self.recording_list)
+        rec_buttons = QHBoxLayout()
+        add_files = QPushButton("Add files…")
+        add_files.clicked.connect(self.browse_recording_files)
+        rec_download = QPushButton("Download from link…")
+        rec_download.clicked.connect(self.download_video_from_link)
+        move_up = QPushButton("Up")
+        move_up.setObjectName("quiet")
+        move_up.clicked.connect(lambda: self.move_recording_file(-1))
+        move_down = QPushButton("Down")
+        move_down.setObjectName("quiet")
+        move_down.clicked.connect(lambda: self.move_recording_file(1))
+        remove_file = QPushButton("Remove")
+        remove_file.setObjectName("quiet")
+        remove_file.clicked.connect(self.remove_recording_file)
+        for widget in (add_files, rec_download, move_up, move_down, remove_file):
+            rec_buttons.addWidget(widget)
+        rec_buttons.addStretch(1)
+        rec_files_layout.addLayout(rec_buttons)
+        left_column.addWidget(rec_files_card)
+        self.rec_files_card = rec_files_card
         left_column.addStretch(1)
 
         # Output options (locked while generating)
         output_card, output_layout = self.card()
         output_layout.setSpacing(8)
         output_layout.addWidget(self.section_label("Output"))
-        self.mode_banner = QLabel(
-            "Transcript only is on: no slides, just the words and who said them. "
-            "Turn it off in Settings › General."
-        )
-        self.mode_banner.setObjectName("modeBanner")
-        self.mode_banner.setWordWrap(True)
-        self.mode_banner.setVisible(False)
-        output_layout.addWidget(self.mode_banner)
         output_layout.addWidget(self.field_label("Title"))
         self.title_edit = QLineEdit()
         self.title_edit.textEdited.connect(lambda _text: self.sync_output_to_title())
@@ -1728,7 +1782,146 @@ class MainWindow(QMainWindow):
         advanced_layout.addWidget(self.hint_label("Set up WhisperX and speaker labels in Settings."))
         output_layout.addWidget(advanced)
         right_column.addWidget(output_card)
-        self.configuration_cards = [video_card, deck_card, comments_card, output_card]
+
+        rec_card, rec_layout = self.card()
+        rec_layout.setSpacing(8)
+        rec_layout.addWidget(self.section_label("Transcript"))
+        rec_layout.addWidget(self.field_label("Title (the files are named after it)"))
+        self.rec_title_edit = QLineEdit()
+        self.rec_title_edit.setPlaceholderText("e.g. Session 12")
+        rec_layout.addWidget(self.rec_title_edit)
+        rec_layout.addWidget(self.field_label("Date recorded (optional; written in the heading as typed)"))
+        self.rec_date_edit = QLineEdit()
+        self.rec_date_edit.setPlaceholderText("e.g. 14 March 2026")
+        rec_layout.addWidget(self.rec_date_edit)
+
+        rec_layout.addWidget(self.field_label("How many people talk?"))
+        people_row = QHBoxLayout()
+        self.people_unsure_check = QCheckBox("Not sure")
+        self.people_min_spin = QSpinBox()
+        self.people_min_spin.setRange(1, 20)
+        self.people_max_spin = QSpinBox()
+        self.people_max_spin.setRange(1, 20)
+        self.people_unsure_check.setChecked(self.settings.value("recording/people_unsure", True, type=bool))
+        self.people_min_spin.setValue(int(self.settings.value("recording/people_min", 2)))
+        self.people_max_spin.setValue(int(self.settings.value("recording/people_max", 8)))
+        people_row.addWidget(self.people_unsure_check)
+        people_row.addSpacing(12)
+        people_row.addWidget(self.hint_label("Between"))
+        people_row.addWidget(self.people_min_spin)
+        people_row.addWidget(self.hint_label("and"))
+        people_row.addWidget(self.people_max_spin)
+        people_row.addStretch(1)
+        rec_layout.addLayout(people_row)
+        rec_layout.addWidget(
+            self.hint_label(
+                "A range suits a game better than an exact number: some players may be absent, "
+                "and one person doing voices can sound like several."
+            )
+        )
+        self.people_unsure_check.toggled.connect(self.people_changed)
+        self.people_min_spin.valueChanged.connect(self.people_changed)
+        self.people_max_spin.valueChanged.connect(self.people_changed)
+
+        rec_layout.addWidget(self.field_label("Names to listen for"))
+        names_row = QHBoxLayout()
+        self.rec_names_edit = DropLineEdit()
+        self.rec_names_edit.setPlaceholderText("Optional .txt or .md list of names, most important first")
+        self.rec_names_edit.setText(str(self.settings.value("recording/names", "") or ""))
+        self.rec_names_edit.file_dropped.connect(self.set_recording_names)
+        choose_names = QPushButton("Choose…")
+        choose_names.clicked.connect(self.browse_recording_names)
+        clear_names = QPushButton("Clear")
+        clear_names.setObjectName("quiet")
+        clear_names.clicked.connect(lambda: self.set_recording_names(""))
+        names_row.addWidget(self.rec_names_edit, 1)
+        names_row.addWidget(choose_names)
+        names_row.addWidget(clear_names)
+        rec_layout.addLayout(names_row)
+        names_status_row = QHBoxLayout()
+        self.rec_names_status = self.hint_label("")
+        show_names = QPushButton("Show names used")
+        show_names.setObjectName("quiet")
+        show_names.clicked.connect(self.show_names_used)
+        names_status_row.addWidget(self.rec_names_status, 1)
+        names_status_row.addWidget(show_names)
+        rec_layout.addLayout(names_status_row)
+        self.names_budget_combo = WheelSafeComboBox()
+        self.names_budget_combo.addItem("Room for names: standard", 96)
+        self.names_budget_combo.addItem("Room for names: larger (trial)", 150)
+        self.names_budget_combo.setCurrentIndex(
+            1 if int(self.settings.value("recording/names_budget", 96)) == 150 else 0
+        )
+        self.names_budget_combo.currentIndexChanged.connect(self.names_budget_changed)
+        rec_layout.addWidget(self.names_budget_combo)
+
+        rec_layout.addWidget(self.field_label("Create"))
+        self.rec_md_check = QCheckBox("Transcript (.md), ready for Claude")
+        self.rec_md_check.setChecked(True)
+        self.rec_docx_check = QCheckBox("Word copy of the transcript (.docx)")
+        self.rec_docx_check.setChecked(self.settings.value("recording/docx", False, type=bool))
+        self.rec_docx_check.toggled.connect(lambda checked: self.settings.setValue("recording/docx", checked))
+        self.rec_zip_check = QCheckBox("Bundle into one .zip, with the files below")
+        self.rec_zip_check.setChecked(self.settings.value("recording/zip", True, type=bool))
+        self.rec_zip_check.toggled.connect(lambda checked: self.settings.setValue("recording/zip", checked))
+        for check in (self.rec_md_check, self.rec_docx_check, self.rec_zip_check):
+            rec_layout.addWidget(check)
+        rec_layout.addWidget(self.field_label("Also include in the .zip (copied exactly as they are)"))
+        self.include_list = QListWidget()
+        self.include_list.setMaximumHeight(90)
+        for value in self.load_include_setting():
+            self.add_include_item(value)
+        rec_layout.addWidget(self.include_list)
+        include_buttons = QHBoxLayout()
+        add_include = QPushButton("Add…")
+        add_include.clicked.connect(self.browse_include_files)
+        remove_include = QPushButton("Remove")
+        remove_include.setObjectName("quiet")
+        remove_include.clicked.connect(self.remove_include_file)
+        include_buttons.addWidget(add_include)
+        include_buttons.addWidget(remove_include)
+        include_buttons.addStretch(1)
+        rec_layout.addLayout(include_buttons)
+
+        rec_layout.addWidget(self.field_label("Save in folder"))
+        folder_row = QHBoxLayout()
+        self.rec_folder_edit = QLineEdit(str(self.settings.value("recording/folder", "") or ""))
+        self.rec_folder_edit.setPlaceholderText("Folder for the transcript")
+        self.rec_folder_edit.editingFinished.connect(
+            lambda: self.settings.setValue("recording/folder", self.rec_folder_edit.text().strip())
+        )
+        choose_folder = QPushButton("Choose…")
+        choose_folder.clicked.connect(self.browse_recording_folder)
+        folder_row.addWidget(self.rec_folder_edit, 1)
+        folder_row.addWidget(choose_folder)
+        rec_layout.addLayout(folder_row)
+
+        rec_layout.addWidget(self.field_label("Accuracy"))
+        rec_accuracy = QFrame()
+        rec_accuracy.setObjectName("segmented")
+        rec_accuracy_layout = QHBoxLayout(rec_accuracy)
+        rec_accuracy_layout.setContentsMargins(4, 4, 4, 4)
+        rec_accuracy_layout.setSpacing(4)
+        self.rec_accuracy_buttons: list[QPushButton] = []
+        for index, label in enumerate(("Maximum · Large-v3", "Faster · Turbo")):
+            button = QPushButton(label)
+            button.setObjectName("segment")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setChecked(index == self.model_combo.currentIndex())
+            button.clicked.connect(lambda _checked=False, i=index: self.model_combo.setCurrentIndex(i))
+            rec_accuracy_layout.addWidget(button)
+            self.rec_accuracy_buttons.append(button)
+        self.model_combo.currentIndexChanged.connect(
+            lambda i: self.rec_accuracy_buttons[i].setChecked(True) if 0 <= i < 2 else None
+        )
+        self.model_combo.currentIndexChanged.connect(lambda _i: self.update_names_status())
+        rec_layout.addWidget(rec_accuracy)
+        right_column.addWidget(rec_card)
+        self.rec_card = rec_card
+        self.lecture_cards = [video_card, deck_card, comments_card, output_card]
+        self.recording_cards = [rec_files_card, rec_card]
+        self.configuration_cards = [video_card, deck_card, comments_card, output_card, rec_files_card, rec_card]
         self.deck_card = deck_card
 
         # Run panel: primary action, progress and results
@@ -1757,6 +1950,10 @@ class MainWindow(QMainWindow):
         self.folder_button.setEnabled(False)
         self.folder_button.clicked.connect(self.open_output_folder)
         result_buttons.addWidget(self.cancel_button)
+        self.retry_speakers_button = QPushButton("Try the speakers again")
+        self.retry_speakers_button.setVisible(False)
+        self.retry_speakers_button.clicked.connect(lambda: self.start_recording(retry_speakers=True))
+        result_buttons.addWidget(self.retry_speakers_button)
         result_buttons.addStretch(1)
         result_buttons.addWidget(self.open_button)
         result_buttons.addWidget(self.folder_button)
@@ -1779,10 +1976,347 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.build_settings_dialog()
+        self.set_work_type(str(self.settings.value("ui/type", "lecture") or "lecture"), announce=False)
+        self.people_changed()
+        self.update_names_status()
 
         self.comment_timer = QTimer(self)
         self.comment_timer.setSingleShot(True)
         self.comment_timer.timeout.connect(self.update_comment_count)
+
+    # --- Lecture or Recording -------------------------------------------------
+
+    def set_work_type(self, key: str, announce: bool = True) -> None:
+        key = "recording" if key == "recording" else "lecture"
+        self.work_type = key
+        self.settings.setValue("ui/type", key)
+        self.type_buttons[key].setChecked(True)
+        recording = key == "recording"
+        for card in self.lecture_cards:
+            card.setVisible(not recording)
+        for card in self.recording_cards:
+            card.setVisible(recording)
+        self.retry_speakers_button.setVisible(False)
+        if recording:
+            self.type_hint.setText("Game sessions, meetings, calls, interviews: just the words and who said them.")
+            self.start_button.setText("Create transcript")
+            if announce:
+                self.status.setText("Recording: add the file or files, then create the transcript.")
+        else:
+            self.type_hint.setText("Slides, chat and transcript, for study.")
+            self.start_button.setText("Create lecture pack")
+            if announce:
+                self.status.setText("Choose or drop a lecture recording to begin.")
+
+    def add_recording_files(self, paths: list) -> None:
+        existing = set(self.recording_list.paths())
+        new = sorted(
+            (Path(p).expanduser().resolve() for p in paths),
+            key=lambda path: path.name.casefold(),
+        )
+        from PySide6.QtWidgets import QListWidgetItem
+
+        if not getattr(self, "recording_order_changed", False):
+            # Until the order is changed by hand, keep the whole list in name order.
+            new = sorted(set(new) | existing, key=lambda path: path.name.casefold())
+            self.recording_list.clear()
+            existing = set()
+        added = 0
+        for path in new:
+            if path in existing or not path.is_file():
+                continue
+            item = QListWidgetItem(path.name)
+            item.setData(Qt.ItemDataRole.UserRole, str(path))
+            item.setToolTip(str(path))
+            self.recording_list.addItem(item)
+            added += 1
+        self.relabel_recording_files()
+        if added and not self.rec_title_edit.text().strip():
+            self.rec_title_edit.setText(self.recording_list.paths()[0].stem)
+        if added and not self.rec_folder_edit.text().strip():
+            self.rec_folder_edit.setText(str(self.recording_list.paths()[0].parent))
+        if added:
+            count = self.recording_list.count()
+            self.status.setText(
+                f"{count} file(s) in the order they will be joined. Check the order, then create the transcript."
+            )
+
+    def relabel_recording_files(self) -> None:
+        for row in range(self.recording_list.count()):
+            item = self.recording_list.item(row)
+            item.setText(f"{row + 1}.  {Path(item.data(Qt.ItemDataRole.UserRole)).name}")
+
+    def browse_recording_files(self) -> None:
+        selected, _ = QFileDialog.getOpenFileNames(
+            self, "Add recording files", "",
+            "Recordings (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.m4a *.mp3 *.wav *.aac *.flac *.ogg *.opus *.wma);;All files (*.*)",
+        )
+        if selected:
+            self.add_recording_files(selected)
+
+    def move_recording_file(self, step: int) -> None:
+        row = self.recording_list.currentRow()
+        target = row + step
+        if row < 0 or not 0 <= target < self.recording_list.count():
+            return
+        self.recording_order_changed = True
+        item = self.recording_list.takeItem(row)
+        self.recording_list.insertItem(target, item)
+        self.recording_list.setCurrentRow(target)
+        self.relabel_recording_files()
+
+    def remove_recording_file(self) -> None:
+        for item in self.recording_list.selectedItems():
+            self.recording_list.takeItem(self.recording_list.row(item))
+        if not self.recording_list.count():
+            self.recording_order_changed = False
+        self.relabel_recording_files()
+
+    def browse_recording_names(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Choose a list of names", "", "Names lists (*.txt *.md);;All files (*.*)"
+        )
+        if selected:
+            self.set_recording_names(selected)
+
+    def set_recording_names(self, value: str) -> None:
+        value = str(value).strip().strip('"')
+        self.rec_names_edit.setText(value)
+        self.settings.setValue("recording/names", value)
+        self.update_names_status()
+
+    def names_budget_changed(self, _index: int) -> None:
+        self.settings.setValue("recording/names_budget", int(self.names_budget_combo.currentData()))
+        self.update_names_status()
+
+    def recording_model_dir(self) -> Path:
+        app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        name = re.sub(r"[^0-9A-Za-z._-]+", "-", str(self.model_combo.currentData()))
+        return app_data / "LectureTranscriptSlides" / "models" / "trusted" / name
+
+    def names_fit(self) -> tuple[list[str], list[str], bool]:
+        from names_list import fit_names, load_names, whisper_token_counter
+
+        names = load_names(self.rec_names_edit.text().strip() or None)
+        selected = self.recording_model_dir()
+        # Large-v3 and Turbo share one tokenizer, so either one's files give the exact count.
+        candidates = [selected] + sorted(p for p in selected.parent.glob("*") if p != selected)
+        model_dir = next((p for p in candidates if (p / "tokenizer.json").is_file()), selected)
+        counter, exact = whisper_token_counter(model_dir)
+        used = fit_names(names, counter, int(self.names_budget_combo.currentData()))
+        return names, used, exact
+
+    def update_names_status(self) -> None:
+        if not hasattr(self, "rec_names_status"):
+            return
+        path = self.rec_names_edit.text().strip()
+        if not path:
+            self.rec_names_status.setText("No names list chosen.")
+            return
+        if not Path(path).is_file():
+            self.rec_names_status.setText("That names list can't be found.")
+            return
+        names, used, exact = self.names_fit()
+        if not names:
+            self.rec_names_status.setText("No names found in that file.")
+            return
+        estimate = "" if exact else " (estimated until the speech model is downloaded)"
+        if len(used) == len(names):
+            self.rec_names_status.setText(f"All {len(names)} names fit{estimate}.")
+        else:
+            self.rec_names_status.setText(
+                f"The first {len(used)} of {len(names)} names fit{estimate}. Order in the file is priority."
+            )
+
+    def show_names_used(self) -> None:
+        names, used, exact = self.names_fit()
+        if not names:
+            QMessageBox.information(self, APP_NAME, "No names list is chosen, or it has no names.")
+            return
+        text = "These names are given to Whisper:\n\n" + "\n".join(used or ["(none fit)"])
+        if len(used) < len(names):
+            text += f"\n\nNot used ({len(names) - len(used)}): " + ", ".join(names[len(used):len(used) + 15])
+            if len(names) - len(used) > 15:
+                text += ", …"
+        if not exact:
+            text += "\n\nThe count is estimated until the speech model is downloaded."
+        QMessageBox.information(self, APP_NAME, text)
+
+    def people_changed(self, *_args) -> None:
+        unsure = self.people_unsure_check.isChecked()
+        self.people_min_spin.setEnabled(not unsure)
+        self.people_max_spin.setEnabled(not unsure)
+        if self.people_max_spin.value() < self.people_min_spin.value():
+            self.people_max_spin.setValue(self.people_min_spin.value())
+        self.settings.setValue("recording/people_unsure", unsure)
+        self.settings.setValue("recording/people_min", self.people_min_spin.value())
+        self.settings.setValue("recording/people_max", self.people_max_spin.value())
+
+    def speaker_options(self) -> dict[str, int]:
+        if self.people_unsure_check.isChecked():
+            return {}
+        low, high = self.people_min_spin.value(), self.people_max_spin.value()
+        if low == high:
+            return {"num_speakers": low}
+        return {"min_speakers": low, "max_speakers": high}
+
+    def load_include_setting(self) -> list[str]:
+        try:
+            values = json.loads(str(self.settings.value("recording/include", "[]") or "[]"))
+        except ValueError:
+            return []
+        return [str(value) for value in values if str(value).strip()]
+
+    def save_include_setting(self) -> None:
+        paths = [self.include_list.item(row).data(Qt.ItemDataRole.UserRole) for row in range(self.include_list.count())]
+        self.settings.setValue("recording/include", json.dumps(paths))
+
+    def add_include_item(self, value: str) -> None:
+        from PySide6.QtWidgets import QListWidgetItem
+
+        item = QListWidgetItem(Path(value).name)
+        item.setData(Qt.ItemDataRole.UserRole, str(value))
+        item.setToolTip(str(value))
+        self.include_list.addItem(item)
+
+    def browse_include_files(self) -> None:
+        selected, _ = QFileDialog.getOpenFileNames(self, "Files to include in every bundle", "")
+        for value in selected:
+            self.add_include_item(value)
+        if selected:
+            self.save_include_setting()
+
+    def remove_include_file(self) -> None:
+        for item in self.include_list.selectedItems():
+            self.include_list.takeItem(self.include_list.row(item))
+        self.save_include_setting()
+
+    def browse_recording_folder(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "Save the transcript in", self.rec_folder_edit.text())
+        if selected:
+            self.rec_folder_edit.setText(selected)
+            self.settings.setValue("recording/folder", selected)
+
+    def start_recording(self, retry_speakers: bool = False, allow_cpu: bool = False) -> None:
+        from names_list import load_names
+        from transcript_only import RecordingJob
+
+        if self.worker and self.worker.isRunning():
+            return
+        files = self.recording_list.paths()
+        missing = [path for path in files if not path.is_file()]
+        if not files or missing:
+            QMessageBox.critical(
+                self, APP_NAME,
+                "Add the recording file or files first." if not files
+                else "These files can't be found:\n\n" + "\n".join(str(p) for p in missing),
+            )
+            return
+        title = self.rec_title_edit.text().strip() or files[0].stem
+        folder_text = self.rec_folder_edit.text().strip().strip('"')
+        folder = Path(folder_text) if folder_text else files[0].parent
+        if not (self.rec_md_check.isChecked() or self.rec_docx_check.isChecked()):
+            QMessageBox.critical(self, APP_NAME, "Choose at least one output: the transcript or the Word copy.")
+            return
+        self.settings.setValue("recording/folder", str(folder))
+        model_name = self.preflight_transcription_model()
+        if not model_name:
+            return
+        configured = self.whisperx_edit.text().strip().strip('"')
+        whisperx_python = Path(configured).resolve() if configured and Path(configured).is_file() else None
+        try:
+            hf_token = load_huggingface_token() or None
+        except OSError:
+            hf_token = None
+        app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        cache_root = app_data / "LectureTranscriptSlides"
+        fingerprint = hashlib.sha256(
+            "|".join(f"{p}|{p.stat().st_size}|{p.stat().st_mtime_ns}" for p in files).encode("utf-8")
+        ).hexdigest()[:20]
+        job = RecordingJob(
+            sources=files,
+            title=title,
+            output_dir=folder,
+            work_dir=cache_root / "jobs" / f"recording-{fingerprint}",
+            model_name=model_name,
+            model_cache=cache_root / "models",
+            date_recorded=self.rec_date_edit.text().strip(),
+            names=load_names(self.rec_names_edit.text().strip() or None),
+            hotword_tokens=int(self.names_budget_combo.currentData()),
+            speakers=self.speaker_options(),
+            whisperx_python=whisperx_python,
+            hf_token=hf_token,
+            write_markdown=self.rec_md_check.isChecked(),
+            write_docx=self.rec_docx_check.isChecked(),
+            bundle_zip=self.rec_zip_check.isChecked(),
+            also_include=[
+                Path(self.include_list.item(row).data(Qt.ItemDataRole.UserRole))
+                for row in range(self.include_list.count())
+            ],
+            reuse=self.reuse_check.isChecked() or retry_speakers,
+            allow_cpu=allow_cpu,
+        )
+        self.log.clear()
+        self.set_generation_active(True)
+        self.open_button.setEnabled(False)
+        self.folder_button.setEnabled(False)
+        self.progress.setRange(0, 0)
+        self.status.setText("Trying the speaker step again…" if retry_speakers else "Starting…")
+        self.last_output = None
+        self.last_recording_retry = (retry_speakers, allow_cpu)
+        self.worker = RecordingThread(job)
+        self.worker.status.connect(self.status.setText)
+        self.worker.progress.connect(self.processing_progress)
+        self.worker.log.connect(self.append_log)
+        self.worker.completed.connect(self.processing_complete)
+        self.worker.failed.connect(self.processing_failed)
+        self.worker.cancelled.connect(self.recording_cancelled)
+        self.worker.gpu_problem.connect(self.recording_gpu_problem)
+        self.worker.start()
+
+    def recording_cancelled(self) -> None:
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.set_generation_active(False)
+        self.status.setText("Cancelled. Finished steps are kept, so running it again picks up from there.")
+
+    def recording_gpu_problem(self, message: str) -> None:
+        import ollama_check
+
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.set_generation_active(False)
+        self.status.setText("The graphics card couldn't run the transcription.")
+        self.append_log(f"Graphics card problem: {message}")
+        models = ollama_check.loaded_models()
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(APP_NAME)
+        prompt.setIcon(QMessageBox.Icon.Warning)
+        prompt.setText("The graphics card couldn't run the transcription.")
+        detail = f"Reason: {message[:300]}"
+        if models:
+            names = ", ".join(f"{m['name']} (about {m['vram_gb']} GB)" for m in models)
+            detail += (
+                f"\n\nOllama has {names} loaded on the graphics card, probably for Codex Bridge. "
+                "Unloading it frees the memory; it loads again the next time someone asks it something."
+            )
+        detail += "\n\nThe processor works too, but is much slower: hours for a long recording."
+        prompt.setInformativeText(detail)
+        unload = prompt.addButton("Unload it and try again", QMessageBox.ButtonRole.AcceptRole) if models else None
+        retry = prompt.addButton("Try again", QMessageBox.ButtonRole.AcceptRole)
+        cpu = prompt.addButton("Use the processor (much slower)", QMessageBox.ButtonRole.ActionRole)
+        prompt.addButton(QMessageBox.StandardButton.Cancel)
+        prompt.setDefaultButton(unload or retry)
+        prompt.exec()
+        clicked = prompt.clickedButton()
+        if unload is not None and clicked is unload:
+            for model in models:
+                ollama_check.unload(model["name"])
+            self.start_recording()
+        elif clicked is retry:
+            self.start_recording()
+        elif clicked is cpu:
+            self.start_recording(allow_cpu=True)
 
     @staticmethod
     def disclosure_button(text: str) -> QPushButton:
@@ -1831,18 +2365,6 @@ class MainWindow(QMainWindow):
         general_layout.addWidget(
             self.hint_label(
                 "With review off, generation goes straight from alignment to writing the files."
-            )
-        )
-        self.transcript_only_check = QCheckBox(
-            "Transcript only: no slides, just the words and who said them (for meetings and calls)"
-        )
-        self.transcript_only_check.setChecked(False)
-        self.transcript_only_check.toggled.connect(self.apply_mode)
-        general_layout.addWidget(self.transcript_only_check)
-        general_layout.addWidget(
-            self.hint_label(
-                "Transcript only switches itself off when LectureWeave+ restarts. It pulls just the "
-                "audio out of the video, so it is quicker, and it also accepts audio files."
             )
         )
         layout.addWidget(general_card)
@@ -1931,18 +2453,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(buttons)
         self.settings_dialog = dialog
 
-    def apply_mode(self, transcript_only: bool) -> None:
-        self.mode_banner.setVisible(transcript_only)
-        self.deck_card.setVisible(not transcript_only)
-        if transcript_only:
-            self.pack_check.setText("Transcript (.md): timestamped, with speaker labels")
-            self.docx_check.setText("Word copy of the transcript (.docx)")
-            self.start_button.setText("Create transcript")
-        else:
-            self.pack_check.setText("Claude pack (.md) — full transcript by slide, for your study Claude")
-            self.docx_check.setText("Word reading copy (.docx) — slide images and transcript")
-            self.start_button.setText("Create lecture pack")
-
     def open_settings(self) -> None:
         self.settings_dialog.exec()
 
@@ -1958,7 +2468,7 @@ class MainWindow(QMainWindow):
             self,
             "Choose lecture recording",
             "",
-            "Recordings (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.m4a *.mp3 *.wav *.aac *.flac *.ogg);;All files (*.*)",
+            "Recordings (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.m4a *.mp3 *.wav *.aac *.flac *.ogg *.opus *.wma);;All files (*.*)",
         )
         if selected:
             self.set_video(selected)
@@ -1969,6 +2479,18 @@ class MainWindow(QMainWindow):
 
     def set_video(self, value: str, keep_names: bool = False) -> None:
         path = Path(value).expanduser().resolve()
+        from transcript_only import is_audio_file
+
+        if is_audio_file(path) or getattr(self, "work_type", "lecture") == "recording":
+            switched = getattr(self, "work_type", "lecture") != "recording"
+            self.set_work_type("recording", announce=False)
+            self.add_recording_files([str(path)])
+            if switched:
+                self.status.setText(
+                    f"{path.name} is an audio file, so LectureWeave+ switched to Recording "
+                    "(no slides). Switch back to Lecture at the top if that's wrong."
+                )
+            return
         previous = self.video_edit.text().strip().strip('"')
         if (
             previous
@@ -2000,9 +2522,15 @@ class MainWindow(QMainWindow):
             return
         clipboard = QApplication.clipboard().text().strip().strip("'\"")
         link = clipboard if re.match(r"^(https?|blob):", clipboard, re.IGNORECASE) else ""
-        name = self.title_edit.text().strip() or "Lecture"
-        output = self.output_edit.text().strip().strip('"')
-        folder = Path(output).parent if output else Path.home() / "Downloads"
+        recording = getattr(self, "work_type", "lecture") == "recording"
+        if recording:
+            name = self.rec_title_edit.text().strip() or "Recording"
+            folder_text = self.rec_folder_edit.text().strip()
+            folder = Path(folder_text) if folder_text else Path.home() / "Downloads"
+        else:
+            name = self.title_edit.text().strip() or "Lecture"
+            output = self.output_edit.text().strip().strip('"')
+            folder = Path(output).parent if output else Path.home() / "Downloads"
         dialog = DownloadLinkDialog(self, link, name, folder)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2015,11 +2543,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, str(exc))
             return
         stem = self.safe_file_stem(name)
-        # Name the lecture pack after the same title, in the same folder.
-        self.title_edit.setText(name)
-        self.output_follows_title = True
-        self.output_edit.setText(str(folder / f"{stem}.docx"))
-        self.sync_output_to_title()
+        if recording:
+            self.rec_title_edit.setText(name)
+            self.rec_folder_edit.setText(str(folder))
+        else:
+            # Name the lecture pack after the same title, in the same folder.
+            self.title_edit.setText(name)
+            self.output_follows_title = True
+            self.output_edit.setText(str(folder / f"{stem}.docx"))
+            self.sync_output_to_title()
         destination = folder / f"{stem}.mp4"
         self.video_download_worker = VideoDownloadThread(link, destination)
         self.video_download_worker.progress.connect(self.video_download_progress)
@@ -2057,6 +2589,10 @@ class MainWindow(QMainWindow):
     def video_download_complete(self, path: str) -> None:
         self.video_download_finished()
         self.progress.setValue(1)
+        if getattr(self, "work_type", "lecture") == "recording":
+            self.add_recording_files([path])
+            self.status.setText(f"Downloaded {Path(path).name} and added it to the recording files.")
+            return
         self.set_video(path, keep_names=True)
         self.status.setText(
             f"Recording downloaded to {Path(path).name}. Add chat or decks if you have them, then create the pack."
@@ -2403,6 +2939,10 @@ class MainWindow(QMainWindow):
         self.cancel_button.setVisible(active)
         self.update_button.setEnabled(not active)
         self.settings_button.setEnabled(not active)
+        self.type_buttons["lecture"].setEnabled(not active)
+        self.type_buttons["recording"].setEnabled(not active)
+        if active:
+            self.retry_speakers_button.setVisible(False)
 
     def cancel_processing(self) -> None:
         if self.video_download_worker and self.video_download_worker.isRunning():
@@ -2425,6 +2965,9 @@ class MainWindow(QMainWindow):
 
     def start_processing(self) -> None:
         if self.worker and self.worker.isRunning():
+            return
+        if getattr(self, "work_type", "lecture") == "recording":
+            self.start_recording()
             return
         video = Path(self.video_edit.text().strip().strip('"'))
         if not video.is_file():
@@ -2467,23 +3010,9 @@ class MainWindow(QMainWindow):
         model_name = self.preflight_transcription_model()
         if not model_name:
             return
-        from transcript_only import is_audio_file
-
-        transcript_only = self.transcript_only_check.isChecked() or is_audio_file(video)
         self.status.setText("Starting…")
         QApplication.processEvents()
-        if transcript_only:
-            # Speakers are the point of transcript-only mode: use WhisperX
-            # whenever it is installed, without asking.
-            # No blocking check here: if WhisperX cannot run, the run carries
-            # on without speaker labels and the transcript says why.
-            configured = self.whisperx_edit.text().strip().strip('"')
-            whisperx_python = (
-                Path(configured).resolve() if configured and Path(configured).is_file() else None
-            )
-            proceed = True
-        else:
-            proceed, whisperx_python = self.preflight_whisperx()
+        proceed, whisperx_python = self.preflight_whisperx()
         if not proceed:
             return
         try:
@@ -2519,7 +3048,6 @@ class MainWindow(QMainWindow):
             pseudonymise=self.pseudonymise_check.isChecked(),
             bundle_zip=self.zip_check.isChecked(),
             review_slides=self.settings.value("review/enabled", True, type=bool),
-            transcript_only=transcript_only,
         )
         self.worker.status.connect(self.status.setText)
         self.worker.progress.connect(self.processing_progress)
@@ -2732,7 +3260,13 @@ class MainWindow(QMainWindow):
         message += f"\n\nIn: {files[0].parent}"
         if notes:
             message += "\n\n" + "\n".join(notes)
-        self.notify_finished(True, f"{self.title_edit.text().strip() or files[0].stem} · {files[0].name}")
+        title = getattr(self.worker, "title", None) or self.title_edit.text().strip() or files[0].stem
+        self.notify_finished(True, f"{title} · {files[0].name}")
+        if isinstance(self.worker, RecordingThread):
+            job = self.worker.job
+            self.retry_speakers_button.setVisible(
+                not self.worker.speakers_ok and bool(job.whisperx_python and job.hf_token)
+            )
         QMessageBox.information(self, APP_NAME, message)
         if self.tray_icon is not None:
             self.tray_icon.hide()
@@ -2992,6 +3526,16 @@ def run_self_test() -> int:
         import pptx  # noqa: F401  (needed for PowerPoint slide packs)
     except ImportError:
         return 11
+    try:
+        import ollama_check  # noqa: F401  (Recording: frees graphics memory on request)
+        import tokenizers  # noqa: F401  (Recording: counts the names that fit)
+        from names_list import parse_names
+        from transcript_only import split_turns  # noqa: F401
+        from whisperx_bridge import run_whisperx_step  # noqa: F401
+    except ImportError:
+        return 12
+    if parse_names("# Cast\n- Ada Vale (also Ada) – navigator\n", markdown=True) != ["Ada Vale"]:
+        return 13
     return 0
 
 
